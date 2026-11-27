@@ -31,9 +31,11 @@ from pathlib import Path
 
 import numpy as np
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 W, H = 320, 180            # the picture is looked at small: only the lines matter
 MAX_FRAMES = 24            # frames spread through the video
-MIN_SIZE = 0.12            # the smallest a webcam may be, as a part of the width or height
+MIN_SIZE = 0.08            # the smallest a webcam may be, as a part of the width or height
 MAX_SIZE = 0.60            # and the largest
 ASPECT_MIN = 0.55          # the narrowest: a phone held upright is about 0.56
 ASPECT_MAX = 3.20          # the widest: a banner or a ticker is wider than this
@@ -54,7 +56,7 @@ def _frames(path: str | Path, count: int = MAX_FRAMES) -> np.ndarray:
             ["ffmpeg", "-v", "error", "-i", str(path),
              "-vf", f"fps={rate:.4f},scale={W}:{H},format=gray",
              "-frames:v", str(count), "-f", "rawvideo", "-"],
-            capture_output=True, timeout=180)
+            capture_output=True, timeout=180, creationflags=NO_WINDOW)
     except Exception:  # noqa: BLE001 - no ffmpeg or an unreadable file: no facecam, not a failure
         return np.zeros((0, H, W), dtype=np.uint8)
     raw = proc.stdout or b""
@@ -69,7 +71,7 @@ def _duration(path: str | Path) -> float:
     try:
         proc = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                "-of", "default=nw=1:nk=1", str(path)],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
         return float((proc.stdout or "").strip() or 0)
     except Exception:  # noqa: BLE001
         return 0.0
@@ -102,7 +104,7 @@ def _peaks(profile: np.ndarray, limit: int) -> list[tuple[int, float]]:
 def _size(path: str | Path) -> tuple[int, int]:
     proc = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                            "-show_entries", "stream=width,height", "-of", "default=nw=1", str(path)],
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
     w = h = 0
     for line in (proc.stdout or "").splitlines():
         if "=" not in line:
@@ -204,7 +206,7 @@ def _full_frame(path: str | Path) -> np.ndarray | None:
         raw = subprocess.run(
             ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, _duration(path) / 2.0):.1f}", "-i", str(path),
              "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
-            capture_output=True, timeout=120).stdout or b""
+            capture_output=True, timeout=120, creationflags=NO_WINDOW).stdout or b""
     except Exception:  # noqa: BLE001
         return None
     if len(raw) < w * h:
@@ -288,7 +290,7 @@ def _frame_jpeg(path: str | Path, width: int = 768) -> bytes:
             ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, _duration(path) / 2.0):.1f}", "-i", str(path),
              "-frames:v", "1", "-vf", f"scale={width}:-2", "-pix_fmt", "yuvj420p", "-q:v", "4",
              "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-            capture_output=True, timeout=120).stdout or b""
+            capture_output=True, timeout=120, creationflags=NO_WINDOW).stdout or b""
     except Exception:  # noqa: BLE001
         return b""
 
@@ -362,6 +364,15 @@ def detect(path: str | Path, ask=None) -> dict | None:
         seen = _seen(path, hinted, w, h, still, light)
         if seen:
             return seen
+        if not found:
+            # Soft or borderless webcams have no edges to measure. The model saw a person there, so its own
+            # box is used as it is, as long as it is the size of a webcam.
+            fx, fy, fw, fh = (min(1.0, max(0.0, float(v))) for v in hinted)
+            if MIN_SIZE <= fw <= MAX_SIZE and MIN_SIZE <= fh <= MAX_SIZE:
+                x, y = int(fx * w), int(fy * h)
+                bw, bh = int(min(fw, 1 - fx) * w), int(min(fh, 1 - fy) * h)
+                return {"x": x, "y": y, "w": bw, "h": bh, "corner": _corner(x, y, x + bw, y + bh, w, h),
+                        "score": 0.0, "conf": "low"}
     if not found:
         return None
     return _finish(path, found[0], w, h, still)

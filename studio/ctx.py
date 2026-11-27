@@ -1,4 +1,4 @@
-"""Which user the current code is running for.
+﻿"""Which user the current code is running for.
 
 Web requests get it from the session cookie (set by the middleware in server.py). Background threads have no
 request, so they set it themselves from the job, recording or post they are working on. Every module that
@@ -8,7 +8,7 @@ import collections
 import contextlib
 import contextvars
 
-_uid = contextvars.ContextVar("peakcut_uid", default=None)
+_uid = contextvars.ContextVar("CLIPFORGE_uid", default=None)
 
 
 class NoUser(RuntimeError):

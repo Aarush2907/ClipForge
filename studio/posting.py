@@ -1,4 +1,4 @@
-"""Post queue: decides when each finished clip goes to which account, posts it, and tracks views."""
+﻿"""Post queue: decides when each finished clip goes to which account, posts it, and tracks views."""
 import secrets
 import threading
 import time
@@ -65,6 +65,7 @@ def _next_slot(account_id, gap_min, cap):
 
 
 def enqueue(job, clip, account_ids, now=False) -> list:
+    return []  # posting to YouTube, Instagram and TikTok is turned off
     c = creators.get(job["creator"]) or creators.DEFAULTS
     made = []
     with _lock:
@@ -89,6 +90,7 @@ def enqueue(job, clip, account_ids, now=False) -> list:
 
 
 def on_clip_ready(job, clip):
+    return  # posting to YouTube, Instagram and TikTok is turned off
     """Called once when a clip first finishes rendering."""
     c = creators.get(job["creator"])
     if not c or not c["autopost"] or not c["accounts"]:
@@ -98,6 +100,24 @@ def on_clip_ready(job, clip):
     made = enqueue(job, clip, c["accounts"])
     if made:
         creators.log(c["id"], f"Queued for {len(made)} account(s): {clip.get('title') or clip.get('hook')}")
+
+
+def limit_tags(text, most=30):
+    """Instagram refuses a post with more than 30 hashtags. Keep the first `most` (each only once), drop the rest."""
+    import re
+    seen, kept = set(), 0
+
+    def keep(m):
+        nonlocal kept
+        tag = m.group(0).lstrip("#\u2060").lower()
+        if tag in seen or kept >= most:
+            return ""
+        seen.add(tag)
+        kept += 1
+        return m.group(0).replace("\u2060", "")
+    out = re.sub(r"[\u2060\u200b]", "", text)
+    out = re.sub(r"#\w+", keep, out)
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
 
 
 def _caption(clip, creator):
@@ -120,7 +140,7 @@ def _post(p):
         if acc["platform"] == "youtube":
             rid, url = accounts.youtube_upload(acc, path, title, cap + "\n\n#Shorts", clip.get("hashtags", []), creator["privacy"])
         elif acc["platform"] == "instagram":
-            rid, url = accounts.instagram_upload(acc, path, f"{title}\n\n{cap}", job["id"])
+            rid, url = accounts.instagram_upload(acc, path, limit_tags(f"{title}\n\n{cap}"), job["id"])
         elif acc["platform"] == "tiktok":
             rid, url = accounts.tiktok_upload(acc, path, f"{title}\n\n{cap}", creator["privacy"])
         else:
@@ -248,7 +268,7 @@ def overview() -> dict:
 
 def digest_text() -> str:
     o = overview()
-    lines = ["PeakCut daily summary"]
+    lines = ["ClipForge daily summary"]
     for r in o["creators"]:
         lines.append(f"- {r['name']}: {r['state']}, {r['clips_today']} clips today, {r['posted_today']} posted today, "
                      f"{r['queued']} waiting, {r['failed']} failed, {r['views']} views")

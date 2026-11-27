@@ -33,14 +33,14 @@ SCHEMA = {
 
 HEAD = """You are a clip scout for short-form gaming and streaming videos (YouTube Shorts, Reels, TikTok).
 Below is a timestamped transcript of part of a video. Each line starts with [seconds]. Lines marked (LOUD)
-are where the audio got much louder than usual: shouting, laughing, sudden action. Lines marked (CHAT)
-are where the live chat suddenly got much busier, which usually means viewers reacted to something.
+are where the streamer got much louder than usual: shouting, laughing, screaming, rage. Lines marked (CHAT)
+are where live chat suddenly got much busier: viewers reacting.
 
 Video title: {title}
 Channel: {uploader}
 
-Pick up to {n} moments that would work as standalone clips for someone who has never seen the stream:
-funny moments, fails, clutch plays, rage, shock, hot takes, or a short story with a payoff.
+Pick up to {n} moments of STREAMER energy or chat hype. Someone scrolling Shorts should feel the reaction,
+not follow the game's story.
 """
 
 LIVE_NOTE = """
@@ -54,7 +54,11 @@ Rules:
 - Each clip is {min_len} to {max_len} seconds. Use the [seconds] values for start and end.
 - Start on the setup line, not mid-sentence. End right after the payoff or reaction, on the last word of a
   complete sentence: never in the middle of a sentence or a thought. The clip must make sense on its own.
-- Do not pick intros, sponsor reads, "like and subscribe", or dead air.
+- Clip the streamer's own energy, or a chat explosion. Prefer lines marked (LOUD) or (CHAT).
+- Do not clip because a character in the game, a radio, GPS, a mission, an NPC, or a cutscene said something.
+  In-game dialogue is not a highlight, even if it is funny on its own.
+- Do not pick intros, sponsor reads, "like and subscribe", quiet story beats, or dead air.
+- If this stretch has no (LOUD) or (CHAT) line, return [].
 - Skip weak moments. Fewer strong clips beat many weak ones. Return [] if nothing is worth clipping.
 - score: 0-100, how likely a stranger keeps watching. Be honest; most clips are 50-80.
 - hook: at most 5 words, ALL CAPS, shown as big text on the video. Curiosity, but true to what happens.
@@ -79,15 +83,16 @@ Never put links, @handles, phone numbers, or "visit / buy / subscribe" calls in 
 
 
 CATEGORIES = {"funny", "fail", "clutch", "rage", "shock", "take", "story", "other"}
+HYPE = 1.2  # how much louder than usual a second must be to count as energy
 _CTRL = re.compile(r"[\x00-\x1f\x7f]+")
 
 GAME_RULES = """
-This stream is {game}. Pick the moments that only mean something with that game in mind:
-- A play, a death, a jump scare, a glitch, a discovery, or the streamer reacting to one.
-- The hook is what was said at that moment, or, if nothing was said, the name of what happened in
-  two or three words ("1 VS 3", "THE SHOT", "HE GOT ME", "CLUTCH"). Never a sentence that needs
-  the game explained.
-- The title names the game when the clip is about it.
+This stream is {game}. That is only context for the title and tags. Do not clip the game's plot.
+- Clip the streamer reacting: a scream, a laugh, rage, shock, a clutch they shout about.
+- Skip NPC talk, radio, missions, cutscenes, and anything a character in the game said.
+- The hook is what the streamer yelled, or two or three words for the reaction ("BRO WHAT", "NO WAY",
+  "HE GOT ME"). Never a sentence that retells the game's story.
+- The title names the game when the clip is about the streamer's reaction in it.
 - The hashtags include {tags}.
 """
 
@@ -160,7 +165,7 @@ def make_lines(words, loud=None, chat=None):
             is_loud = False
             if loud is not None and len(loud):
                 seg = loud[int(s): int(e) + 1]
-                is_loud = bool(len(seg) and seg.max() > 1.5)
+                is_loud = bool(len(seg) and seg.max() > HYPE)
             lines.append({"s": s, "e": e, "text": " ".join(w["w"] for w in cur), "loud": is_loud,
                           "chat": bool(chat and chat(s, e))})
             cur.clear()
@@ -178,6 +183,39 @@ def loud_zscore(db):
     if len(db) < 5:
         return np.zeros(len(db))
     return (db - np.median(db)) / (db.std() + 1e-6)
+
+
+def hype_at(z, s, e):
+    """The loudest second in this stretch. Used to drop quiet story beats."""
+    if z is None or len(z) == 0:
+        return 0.0
+    a, b = max(0, int(s)), min(len(z), max(int(s) + 1, int(math.ceil(e))))
+    if b <= a:
+        return 0.0
+    return float(np.max(z[a:b]))
+
+
+def hype_peaks(z, min_gap=20, thresh=HYPE, n=12):
+    """Seconds where the streamer (or the room) got much louder than usual, spread out."""
+    if z is None or len(z) == 0:
+        return []
+    peaks = []
+    for sec in np.argsort(-z):
+        if float(z[int(sec)]) < thresh:
+            break
+        sec = int(sec)
+        if any(abs(sec - p) < min_gap for p in peaks):
+            continue
+        peaks.append(sec)
+        if len(peaks) >= n:
+            break
+    return peaks
+
+
+def _blend_hype(score, energy):
+    """A loud or chat-hot clip outranks a high-scoring quiet story beat."""
+    hype = max(0, min(100, int(50 + 20 * energy)))
+    return max(0, min(100, int(0.4 * score + 0.6 * hype)))
 
 
 def ask_ai(prompt, schema=None, purpose="AI call", timeout=None):
@@ -283,7 +321,11 @@ def find_clips(words, db, duration, title="", uploader="", max_clips=6, min_len=
         t += WINDOW_SEC - OVERLAP_SEC
     per_window = max(2, min(8, int(np.ceil(max_clips * 1.5 / len(windows))) + 1))
     extra = _game_rules(game)
+    peaks = hype_peaks(z, min_gap=max(12, min_len // 2), n=max(max_clips * 4, 8))
+    energy_first = bool(peaks)
     for a, b in windows:
+        if energy_first and hype_at(z, a, b) < HYPE:
+            continue  # quiet stretch: in-game talk, not a reaction
         chunk = [l for l in lines if a <= l["s"] < b]
         if len(chunk) < 3:
             continue
@@ -300,16 +342,33 @@ def find_clips(words, db, duration, title="", uploader="", max_clips=6, min_len=
     if not used_model:
         found = fallback_by_loudness(db, words, max_clips, max_len, duration)
         note = "The AI was unavailable, so clips were picked by loudness only."
+        energy_first = False
     clips = []
     for c in sorted(found, key=lambda c: -_num(c.get("score"))):
         s, e = _snap(c, lines, words, min_len, max_len, duration)
         if e - s < min(min_len, duration) - 1:
             continue
+        energy = hype_at(z, s, e)
+        if energy_first and energy < HYPE:
+            continue  # the AI followed the game's story; this stretch was not loud
         if _overlaps(s, e, clips):
             continue  # overlaps a better clip
-        clips.append(_tidy(c, s, e, game))
+        item = _tidy(c, s, e, game)
+        if energy_first:
+            item["score"] = _blend_hype(item["score"], energy)
+        clips.append(item)
         if len(clips) >= max_clips:
             break
+    if energy_first and not clips:
+        found = fallback_by_loudness(db, words, max_clips, max_len, duration)
+        note = "Nothing hyped enough from the AI, so the loudest moments were used."
+        for c in found:
+            s, e = _snap(c, lines, words, min_len, max_len, duration)
+            if e - s < min(min_len, duration) - 1 or _overlaps(s, e, clips):
+                continue
+            clips.append(_tidy(c, s, e, game))
+            if len(clips) >= max_clips:
+                break
     clips.sort(key=lambda c: c["start"])
     return clips, {"model": used_model, "tokens": tokens, "note": note}
 
@@ -362,7 +421,8 @@ def describe(text, title="", uploader="", game=None, timeout=None):
 # ---------------------------------------------------------------- live: two judges that never see each other's input
 TRANSCRIPT_JUDGE = """You are a clip scout for short-form gaming and streaming videos (YouTube Shorts, Reels, TikTok).
 You only get the WORDS spoken on a live stream: a timestamped transcript, each line starting with [seconds].
-You cannot hear how loud anything was or see the chat; judge purely on what was said.
+You cannot hear how loud anything was or see the chat. Still, only pick moments that sound like the
+streamer reacting: shouting, laughing, raging, shock. Skip NPC talk, radio, missions and in-game story.
 
 Stream title: {title}
 Channel: {uploader}
@@ -370,8 +430,8 @@ Channel: {uploader}
 The transcript covers seconds {start:.0f} to {now:.0f}. If a moment is still unfolding at the very end, leave it out;
 you will see it again in the next check.
 {must}
-Pick up to {n} moments that would work as standalone clips for someone who has never seen the stream:
-funny moments, fails, clutch plays, rage, shock, hot takes, or a short story with a payoff.
+Pick up to {n} moments of streamer energy that would work as standalone clips:
+funny reactions, fails they shout about, clutch plays they scream, rage, shock. Not a quiet story beat.
 """
 MUST_PICK = "This time you MUST return the single best moment in this stretch, even if it is only decent."
 NOT_MUST = "Most checks should return []. Only return a moment you would stop scrolling for."
@@ -415,8 +475,10 @@ SIGNAL_JUDGE = """You judge a live stream ONLY from its reaction signals. You ca
 Each line is a 2-second slice: [seconds] L=how much louder than usual the streamer was (0 = normal,
 +2 or more = shouting or laughing hard, negative = quieter){chat_note}
 
-Find moments where something clearly happened: a sudden jump in loudness (shouting, screaming, laughing),
-{chat_hint}a stretch that stays well above normal. Ignore steady background noise or music that is loud the whole time.
+Find moments where the STREAMER or CHAT exploded: a sudden jump in loudness (shouting, screaming, laughing),
+{chat_hint}a stretch that stays well above normal.
+Ignore a game that is loud the whole time (engines, gunfire, music, explosions with no scream on top).
+Ignore NPC or radio chatter: you cannot hear words, so only trust a spike, not a steady noisy game.
 Return up to 3 moments with start and end (seconds), score 0-100 for how strong the reaction is, and a short reason.
 Return [] if nothing stands out. Most stretches have nothing.
 

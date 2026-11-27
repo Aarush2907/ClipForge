@@ -1,4 +1,4 @@
-"""Live sessions: record a stream into a rolling buffer, transcribe as it goes, let the AI pick clips."""
+﻿"""Live sessions: record a stream into a rolling buffer, transcribe as it goes, let the AI pick clips."""
 import collections
 import json
 import re
@@ -66,7 +66,7 @@ def resolve(url: str) -> dict:
     """Ask yt-dlp for the stream's playable address. Raises NotLive if the channel is offline."""
     import yt_dlp
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "logger": _Quiet(),
-            "format": "b[height<=720]/bv*[height<=720]+ba/b"}
+            "format": "b[height<=1080]/bv*[height<=1080]+ba/b"}
     if media.is_youtube(url) and media.youtube_paused():
         raise NotLive(media.YT_BLOCKED)
     try:
@@ -154,8 +154,8 @@ class Session:
         self.base = {}                # running averages the jumps are measured against, shown on the card
         self.spikes = 0
         self.game = ""                # which game this stream is, when it can be told
-        self.facecam_box = None       # where the webcam is, found once the first clip is made
-        self.facecam_checked = False  # the look is made once, even when it finds nothing
+        self.facecam_box = None       # where the webcam is, found once and then used on every clip
+        self.facecam_tries = 0        # a miss on one clip is tried again on the next few
         self.ai_busy = 0.0            # when the AI check now running was started, 0 when none is
 
     def _ask_ai(self, window=None, why=None):
@@ -185,11 +185,16 @@ class Session:
         picture. A stream where the webcam is a square picture along the right edge, or
         one where there is no webcam at all and the game has panels of its own, is told
         apart from a real camera by what moves: a person sits still, the game does not."""
+        mine = jobs.saved_facecam(self.job, src)   # the box the person drew for this streamer comes first
+        if mine:
+            self.job["facecam"] = [int(v) for v in mine[0]]
+            self.job["facecam_size"] = list(mine[1])
+            return self.job["facecam"]
         try:
             box = facecam.detect(src, ask=brain.look_for_facecam)
         except Exception:  # noqa: BLE001 - a missing facecam is not a failure
             return None
-        if not box or box.get("conf") != "high":
+        if not box:
             return None
         self.job["facecam"] = [box["x"], box["y"], box["w"], box["h"]]
         return self.job["facecam"]
@@ -406,7 +411,7 @@ class Session:
         return True
 
     AUTO_BEFORE, AUTO_AFTER, AUTO_GAP = 30, 20, 60   # seconds of stream sent around a jump; least time between jumps
-    JUMP = 0.6                                        # 60% louder or busier than the last three minutes
+    JUMP = 0.5                                        # 50% louder or busier than the last three minutes
 
     def _watch_spikes(self):
         """Always on. Keep a running average of loudness and chat over the last three minutes (leaving out the
@@ -444,9 +449,33 @@ class Session:
             self.last_spike = n
             self.spikes += 1
 
+    def _chat_slice(self, lo, hi):
+        """Chat activity per second for this stretch: people when we have names, else messages."""
+        people = self.chat_people()
+        if people:
+            return [len(people.get(t, ())) for t in range(lo, hi)], "people"
+        if self.chat_on or self.chat_total:
+            return [self.chat.get(t, 0) for t in range(lo, hi)], "messages"
+        return None, "messages"
+
+    def _title_hype(self, start, end, title, up, reaction, why):
+        """Hook and title for a loud/chat moment. The words only describe it; they do not decide the cut."""
+        text = " ".join(w["w"] for w in self.words if start - 1 <= w["s"] <= end + 1)
+        try:
+            c = brain.describe(text, title, up, game=self._game(), timeout=config.LIVE_AI_TIMEOUT)
+        except Exception as e:  # noqa: BLE001
+            self.job["ai"]["last_error"] = str(e)[-200:]
+            c = {"score": 0, "category": "other", "hook": "", "title": title or "Hype moment",
+                 "description": "", "hashtags": [], "highlight_words": [], "reason": "Streamer or chat hype."}
+        c.update(start=round(start, 2), end=round(end, 2),
+                 score=max(int(c.get("score") or 0), int(reaction or 0)))
+        c["judges"] = {"words": None, "reaction": reaction, "why": why}
+        c["reason"] = (c.get("reason") or "Streamer or chat hype.") + f" ({why}.)"
+        return c
+
     def _ai_check(self, window=None, why=None):
-        """Judge 1 reads only the words. If it finds a moment, judge 2 reads only the loudness and chat activity
-        for the same stretch, without seeing the words. A clip is made when both say yes (or as set in Setup)."""
+        """A jump in loudness or chat is clipped from that energy. On a scheduled check, both judges still run,
+        but a quiet in-game story beat with no reaction is dropped."""
         st = self.settings
         every = int(st.get("ai_every_min", 3)) or 3
         if window:                    # just the stretch around a jump, or around someone saying "clip"
@@ -460,7 +489,10 @@ class Session:
         last_clip = max((c.get("made_at", 0) for c in self.job["clips"]), default=self.started_at)
         must = st["must_clip_min"] > 0 and time.time() - last_clip >= st["must_clip_min"] * 60
         verdict = {"t": round(now), "transcript": None, "reaction": None, "trigger": why}
-        if len(win) < 8:
+        spike = bool(why and str(why).startswith("Jump"))
+        if len(win) < 4 and spike:
+            pass  # a scream with almost no words is still a clip
+        elif len(win) < 8:
             self.skipped += 1
             return self._verdict(verdict, "Skipped: nobody talking")
         if len(recent) >= st["live_per_hour"] and not must:
@@ -468,6 +500,44 @@ class Session:
             return self._verdict(verdict, f"Skipped: {st['live_per_hour']} clips this hour already")
         usage.set_context(self.job["creator"], self.job["title"] or "Live stream")
         title, up = self.job["title"], self.job["uploader"]
+        z = brain.loud_zscore(np.array(self.db, dtype=np.float32)) if self.db else np.zeros(1)
+        lo, hi = int(ws), int(now) + 1
+        chat, unit = self._chat_slice(lo, hi)
+
+        if spike:
+            try:
+                sig, tok2 = brain.judge_signals(z[lo:hi] if lo < len(z) else z, chat, lo, now,
+                                                unit=unit, timeout=config.LIVE_AI_TIMEOUT)
+                self.checks += 1
+                self.tokens += tok2
+            except Exception as e:  # noqa: BLE001
+                sig = []
+                self.job["ai"]["last_error"] = str(e)[-200:]
+            moments = [m for m in sig if m.get("score", 0) >= 50]
+            if not moments:
+                moments = [{"start": max(ws, now - st["max_len"]), "end": now, "score": 70, "reason": why}]
+            added = 0
+            for m in moments:
+                s = max(ws, float(m["start"]) - 4)
+                e = min(now, max(s + st["min_len"], float(m["end"]) + 2))
+                e = min(e, s + st["max_len"], now)
+                if e - s < st["min_len"] - 1:
+                    continue
+                if any(abs(s - k["start"]) < st["min_gap_min"] * 60 for k in self.job["clips"]):
+                    self._verdict(verdict, "Too close to the last clip")
+                    continue
+                rs = int(m.get("score") or 70)
+                verdict["reaction"] = rs
+                c = self._title_hype(s, e, title, up, rs, why or "Jump")
+                self._add_clip(c)
+                self._verdict(verdict, "Clipped: " + (why or "hype"))
+                added += 1
+                if added >= 2:
+                    break
+            if not added:
+                self._verdict(verdict, "Hype jump, but nothing to cut")
+            return
+
         try:
             cands, tok = brain.judge_transcript(win, ws, now, title, up, st["min_len"], st["max_len"], self.job["clips"],
                                                 n=1 if every <= 2 else 2, must=must, game=self._game(),
@@ -481,17 +551,9 @@ class Session:
         verdict["transcript"] = max((c["score"] for c in cands), default=0)
         if not keep:
             return self._verdict(verdict, "Words judge: nothing clip-worthy")
-        z = brain.loud_zscore(np.array(self.db, dtype=np.float32))
-        lo, hi = int(ws), int(now) + 1
-        people = self.chat_people()
-        if people:
-            chat = [len(people.get(t, ())) for t in range(lo, hi)]
-            unit = "people"
-        else:
-            chat = [self.chat.get(t, 0) for t in range(lo, hi)] if (self.chat_on or self.chat_total) else None
-            unit = "messages"
         try:
-            sig, tok2 = brain.judge_signals(z[lo:hi], chat, lo, now, unit=unit, timeout=config.LIVE_AI_TIMEOUT)
+            sig, tok2 = brain.judge_signals(z[lo:hi] if lo < len(z) else z, chat, lo, now,
+                                            unit=unit, timeout=config.LIVE_AI_TIMEOUT)
             self.checks += 1
             self.tokens += tok2
         except Exception as e:  # noqa: BLE001
@@ -499,11 +561,16 @@ class Session:
             self.job["ai"]["last_error"] = str(e)[-200:]
         added = 0
         for c in keep:
+            energy = brain.hype_at(z, c["start"], c["end"])
             match = [m for m in sig if m["end"] >= c["start"] - 10 and m["start"] <= c["end"] + 10 and m["score"] >= 50]
             rs = max((m["score"] for m in match), default=0)
             verdict["reaction"] = rs
-            both = bool(match)
+            both = bool(match) or energy >= brain.HYPE
             ok = both or (st["decide_mode"] == "either" and c["score"] >= 90) or (must and added == 0)
+            if energy < brain.HYPE and not match and not (must and added == 0):
+                self.rejected += 1
+                self._verdict(verdict, "No streamer or chat hype, not clipped")
+                continue
             if not ok:
                 self.rejected += 1
                 self._verdict(verdict, "Reaction judge said no, not clipped")
@@ -511,12 +578,14 @@ class Session:
             if any(abs(c["start"] - k["start"]) < st["min_gap_min"] * 60 for k in self.job["clips"]):
                 self._verdict(verdict, "Too close to the last clip")
                 continue
-            why = "Both judges agreed" if both else ("Words judge was very sure" if c["score"] >= 90 and
-                                                     st["decide_mode"] == "either" else "Forced: no clip for a while")
-            c["judges"] = {"words": c["score"], "reaction": rs or None, "why": why}
-            c["reason"] = f"{c['reason']} ({why.lower()}.)"
+            why_ok = "Both judges agreed" if both else ("Words judge was very sure" if c["score"] >= 90 and
+                                                        st["decide_mode"] == "either" else "Forced: no clip for a while")
+            c["judges"] = {"words": c["score"], "reaction": rs or None, "why": why_ok}
+            c["reason"] = f"{c['reason']} ({why_ok.lower()}.)"
+            if energy:
+                c["score"] = brain._blend_hype(c["score"], energy)
             self._add_clip(c)
-            self._verdict(verdict, "Clipped: " + why.lower())
+            self._verdict(verdict, "Clipped: " + why_ok.lower())
             added += 1
             must = False
             if added >= (1 if every <= 2 else 2):
@@ -607,14 +676,15 @@ class Session:
             return
         finally:
             lst.unlink(missing_ok=True)
-        # Only the gameplay layout uses a webcam, and only once the clip's own file is written: the
-        # webcam is looked for in it, once per stream.
-        if clip.get("layout") == "gameplay":
-            if not self.facecam_checked:
-                self.facecam_box = self._find_facecam(src)
-                self.facecam_checked = True
-            if self.facecam_box:
-                clip["facecam"] = self.facecam_box
+        # The webcam is looked for on the clip's own file. A miss is tried again on later clips, so
+        # one dark or short piece cannot turn the stacked layout off for the rest of the stream.
+        if not self.facecam_box and self.facecam_tries < 3:
+            self.facecam_box = self._find_facecam(src)
+            self.facecam_tries += 1
+        if self.facecam_box:
+            clip["facecam"] = self.facecam_box
+            if clip.get("version", 0) == 0:
+                clip["layout"] = "gameplay"
         dur = segs[-1][2] - segs[0][1]
         offset = self._align(src, segs[0][1] + self.clock_fix, dur)
         self.clock_fix = offset - segs[0][1]  # the two clocks drift ~4 s an hour; start the next clip from here
@@ -791,7 +861,7 @@ def start_session(creator: dict, url=None) -> dict:
     if len(active_mine()) >= config.MAX_LIVE_PER_USER:
         raise ValueError(f"You're already recording {len(active_mine())} streams, the most this server allows at once. Stop one first.")
     if len(active()) >= config.MAX_LIVE_TOTAL or (active() and load.busy()):
-        raise ValueError("PeakCut is recording as many streams as it can right now. Try again in a little while.")
+        raise ValueError("ClipForge is recording as many streams as it can right now. Try again in a little while.")
     from . import tools
     if tools.missing():
         raise ValueError(tools.HELP)

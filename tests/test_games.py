@@ -1,9 +1,9 @@
-"""Gaming streams say which game they are. Knowing it changes the rules the AI reads and the tags every
+﻿"""Gaming streams say which game they are. Knowing it changes the rules the AI reads and the tags every
 post carries.
 
 Runs against the code directly, with its own empty data folder."""
 import os, sys, tempfile
-os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-games-")
+os.environ["CLIPFORGE_DATA"] = tempfile.mkdtemp(prefix="pc-games-")
 sys.path.insert(0, ".")
 from studio import brain, games, live
 fails = []
@@ -52,6 +52,7 @@ check("a stream with no game gets no game tags", "GTA6" in plain["hashtags"], Fa
 rules = brain._game_rules("gta 6")
 check("the game is named in the extra rules", "Grand Theft Auto VI" in rules, True)
 check("the tags are named in the extra rules", "GTA6" in rules, True)
+check("the rules say to skip in-game talk", "NPC" in rules and "cutscene" in rules, True)
 check("a stream with no game gets no extra rules", brain._game_rules(""), "")
 
 # ---- a live session finds its game in the stream's title
@@ -104,6 +105,32 @@ for t in range(0, 3000):
 check("the chat names of a whole stream are not kept", len(users) <= 700, True)
 check("the last few minutes of them still are", 2999 in users and min(users) >= 2999 - 660, True)
 check("the dict is not walked on every message", live._trim_names(users, 3005, 2999), 2999)
+
+# ---- clips come from streamer energy, not a quiet in-game story beat
+import numpy as np
+db = np.zeros(80); db[48:54] = 10
+z = brain.loud_zscore(db)
+peaks = brain.hype_peaks(z, min_gap=10, n=4)
+check("a scream is found as a hype peak", bool(peaks) and min(abs(p - 50) for p in peaks) <= 4, True)
+check("a quiet second is not a hype peak", brain.hype_at(z, 2, 18) < brain.HYPE, True)
+check("the scream stretch is hyped", brain.hype_at(z, 44, 60) >= brain.HYPE, True)
+
+words = [{"w": f"word{i}{'.' if i % 8 == 7 else ''}", "s": float(i), "e": float(i) + 0.8} for i in range(80)]
+def fake_ai(*_a, **_k):
+    return ([{"start": 2, "end": 18, "score": 99, "category": "story", "hook": "PRISON",
+              "title": "Unexpected Prison Release", "description": "the game plot", "hashtags": [],
+              "highlight_words": [], "reason": "in-game dialogue"},
+             {"start": 44, "end": 60, "score": 55, "category": "shock", "hook": "BRO WHAT",
+              "title": "He screamed", "description": "streamer hype", "hashtags": [],
+              "highlight_words": [], "reason": "he screamed"}], "model-a", 10)
+orig = brain.ask_ai
+brain.ask_ai = fake_ai
+try:
+    clips, _info = brain.find_clips(words, db, 80.0, max_clips=4, min_len=10, max_len=25, log=lambda m: None, game="gta 6")
+finally:
+    brain.ask_ai = orig
+check("a high-scoring GTA story beat with no energy is dropped", all("Prison" not in (c.get("title") or "") for c in clips), True)
+check("the loud streamer reaction is kept", any("scream" in (c.get("title") or "").lower() or "BRO" in (c.get("hook") or "") for c in clips), True)
 
 print("ALL PASSED" if not fails else f"{len(fails)} FAILED")
 sys.exit(1 if fails else 0)

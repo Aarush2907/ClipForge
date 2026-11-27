@@ -79,7 +79,7 @@ def install_fonts():
 
 
 LAYOUTS = {"blur": "Full frame + blurred fill", "zoom": "Zoomed in + blurred fill", "crop": "Fill the screen (centre crop)",
-           "gameplay": "Gameplay fills the screen, facecam in the corner"}
+           "gameplay": "Facecam on top, gameplay below"}
 
 
 def _ts(t):
@@ -111,7 +111,7 @@ def _groups(words, per):
 
 def geometry(src_w, src_h, layout):
     """Where the video sits in the 1080x1920 frame, and where hook and captions go."""
-    if src_h >= src_w and layout != "crop":
+    if src_h >= src_w and layout not in ("crop", "gameplay"):
         layout = "crop"  # already vertical or square: nothing to gain from a blurred fill
     if layout == "blur":
         fg_h = min(H, int(round(W * src_h / src_w / 2)) * 2)
@@ -228,24 +228,156 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return head + "\n".join(ev) + "\n"
 
 
-PIP_W = 380            # how wide the facecam is in the 1080-wide frame
-PIP_MARGIN = 26
+FACE_SHARE = 0.30                    # the webcam takes 30% of the height, the game the other 70%
 
 
-def _filter(layout, fg_h, facecam=None):
+def _even(n, lo=2):
+    n = int(round(n))
+    return max(lo, n - (n % 2))
+
+
+def _stack_heights(fw, fh):
+    """How tall the facecam band is. Keep the webcam's shape, but leave room for the game below."""
+    face_h = _even(H * FACE_SHARE)       # always the same split: webcam on top, the game below it
+    return face_h, H - face_h
+
+
+def _fit_band(face, src_w, src_h):
+    """Grow the webcam box, around its middle, to the shape of the band it goes in, so the picture is
+    not cut into: a wide box gets more above and below it (head room), a tall one more at the sides.
+    The part that would fall outside the video is moved back inside."""
+    x, y, w, h = (float(v) for v in face[:4])
+    want = W / _even(H * FACE_SHARE)             # the band's width over its height
+    if w / max(h, 1) > want:
+        h = w / want                              # too wide for the band: taller
+    else:
+        w = h * want                              # too tall for the band: wider
+    cx, cy = x + float(face[2]) / 2, y + float(face[3]) / 2
+    if src_w > 8:
+        w = min(w, src_w)
+    if src_h > 8:
+        h = min(h, src_h)
+    x, y = cx - w / 2, cy - h / 2
+    if src_w > 8:
+        x = max(0.0, min(x, src_w - w))
+    if src_h > 8:
+        y = max(0.0, min(y, src_h - h))
+    return [int(x), int(y), int(w), int(h)]
+
+
+def _game_region(src_w, src_h, fx, fy, fw, fh):
+    """The largest rectangle of the source that does not overlap the webcam: that is the game."""
+    src_w, src_h = int(src_w), int(src_h)
+    regions = []
+    if fx > 8:
+        regions.append((0, 0, fx, src_h))
+    if src_w - (fx + fw) > 8:
+        regions.append((fx + fw, 0, src_w - (fx + fw), src_h))
+    if fy > 8:
+        regions.append((0, 0, src_w, fy))
+    if src_h - (fy + fh) > 8:
+        regions.append((0, fy + fh, src_w, src_h - (fy + fh)))
+    if not regions:
+        return 0, 0, src_w, src_h
+    x, y, w, h = max(regions, key=lambda r: r[2] * r[3])
+    if w * h < 0.35 * src_w * src_h:
+        return 0, 0, src_w, src_h
+    return x, y, w, h
+
+
+def _face_box(facecam, src_w, src_h):
+    """The webcam crop, clamped to the source and even, so ffmpeg will take it."""
+    fx, fy, fw, fh = (int(v) for v in facecam[:4])
+    if src_w > 8 and src_h > 8:
+        fx = max(0, min(fx, src_w - 2))
+        fy = max(0, min(fy, src_h - 2))
+        fw = min(fw, src_w - fx)
+        fh = min(fh, src_h - fy)
+    return _even(fx, 0), _even(fy, 0), _even(fw), _even(fh)
+
+
+SEEK_PAD = 12.0  # extra decode before the cut, so we land on a keyframe that is still before it
+
+
+def _starts(path) -> dict:
+    """When the picture and the sound of a file begin, in seconds, by their own clocks."""
+    try:
+        out = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time",
+                   "-of", "csv=p=0", str(path)], timeout=60)
+    except Exception:  # noqa: BLE001
+        return {}
+    got = {}
+    for row in out.splitlines():
+        parts = row.strip().split(",")
+        if len(parts) >= 2 and parts[0] in ("video", "audio"):
+            try:
+                got[parts[0]] = float(parts[1])
+            except ValueError:
+                pass
+    return got
+
+
+def line_up(path: Path, work: Path) -> float:
+    """Last line of defence: if the finished clip's picture and sound do not begin together, move the later one
+    back (no re-encode). Returns how far they were apart. A gap of a few hundredths of a second is ignored."""
+    s = _starts(path)
+    if "video" not in s or "audio" not in s:
+        return 0.0
+    gap = s["video"] - s["audio"]          # + the picture starts late (you hear it first), - the sound starts late
+    if abs(gap) <= 0.04:
+        return 0.0
+    fixed = work / ("fixed_" + path.name)
+    shift_v = -gap if gap > 0 else 0.0
+    shift_a = gap if gap < 0 else 0.0
+    run(["ffmpeg", "-y", "-v", "error", "-itsoffset", f"{shift_v:.3f}", "-i", str(path),
+         "-itsoffset", f"{shift_a:.3f}", "-i", str(path), "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+         "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(fixed)], cwd=work)
+    shutil.move(str(fixed), str(path))
+    return gap
+
+
+def _stream_start(src) -> float:
+    """Where the file's own clock begins: the earlier of its picture and its sound. 0 if it cannot be read."""
+    try:
+        out = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time",
+                   "-of", "csv=p=0", str(src)], timeout=60)
+    except Exception:  # noqa: BLE001 - an unreadable start only means no shift
+        return 0.0
+    starts = []
+    for row in out.splitlines():
+        parts = row.strip().split(",")
+        if len(parts) >= 2 and parts[0] in ("video", "audio"):
+            try:
+                starts.append(float(parts[1]))
+            except ValueError:
+                pass
+    return max(0.0, min(starts)) if starts else 0.0
+
+
+def _filter(layout, fg_h, facecam=None, src_w=0, src_h=0, vin="0:v"):
+    v = f"[{vin}]"
     if layout == "gameplay" and facecam:
-        # The game fills the screen, and the webcam sits in the top corner of it, so a viewer sees
-        # the play and the face at the same time.
-        fx, fy, fw, fh = (int(v) for v in facecam)
+        # Facecam fills the top of the 9:16 frame; the game fills everything below it.
+        fx, fy, fw, fh = _face_box(facecam, src_w, src_h)
         if fw > 8 and fh > 8:
-            pip_h = max(2, int(round(PIP_W * fh / fw)))
-            return (f"[0:v]fps={config.OUT_FPS},split=2[base][fc];"
-                    f"[base]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[b];"
-                    f"[fc]crop={fw}:{fh}:{fx}:{fy},scale={PIP_W}:{pip_h},setsar=1[p];"
-                    f"[b][p]overlay={W - PIP_W - PIP_MARGIN}:{PIP_MARGIN}[v0];")
+            face_h, game_h = _stack_heights(fw, fh)
+            # The band is as tall as the webcam's own shape makes it, so the box you drew is shown whole,
+            # with no blur and nothing added around it.
+            top = (f"[cam]crop={fw}:{fh}:{fx}:{fy},"
+                   f"scale={W}:{face_h}:force_original_aspect_ratio=increase,crop={W}:{face_h},setsar=1[top];")
+            if src_w > 8 and src_h > 8:
+                gx, gy, gw, gh = _game_region(src_w, src_h, fx, fy, fw, fh)
+                gx, gy, gw, gh = _even(gx, 0), _even(gy, 0), _even(gw), _even(gh)
+                game = (f"[game]crop={gw}:{gh}:{gx}:{gy},"
+                        f"scale={W}:{game_h}:force_original_aspect_ratio=increase,crop={W}:{game_h},setsar=1[bot];")
+            else:
+                game = (f"[game]scale={W}:{game_h}:force_original_aspect_ratio=increase,"
+                        f"crop={W}:{game_h},setsar=1[bot];")
+            return (f"{v}fps={config.OUT_FPS},split=2[cam][game];{top}{game}"
+                    f"[top][bot]vstack=inputs=2[v0];")
     if layout == "crop" or (layout == "gameplay" and not facecam):
-        return f"[0:v]fps={config.OUT_FPS},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[v0];"
-    return (f"[0:v]fps={config.OUT_FPS},split=2[a][b];"
+        return f"{v}fps={config.OUT_FPS},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[v0];"
+    return (f"{v}fps={config.OUT_FPS},split=2[a][b];"
             f"[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,"
             f"scale={W}:{H},eq=brightness=-0.14:saturation=1.15[bg];"
             f"[b]scale={W}:{fg_h}:force_original_aspect_ratio=increase,crop={W}:{fg_h}[fg];"
@@ -253,15 +385,27 @@ def _filter(layout, fg_h, facecam=None):
 
 
 def _hook_y(layout, hook_y, facecam=None):
-    """Where the heading goes. In the gameplay layout the webcam sits in the top corner, so a heading
-    across the top would run under it: it goes just below the picture instead."""
+    """Where the heading goes. In the gameplay layout it sits just below the facecam, on the game."""
     if layout == "gameplay" and facecam and len(facecam) == 4 and facecam[2] > 8:
-        return PIP_MARGIN + int(round(PIP_W * facecam[3] / facecam[2])) + 32
+        face_h, _ = _stack_heights(facecam[2], facecam[3])
+        return face_h + 96
     return hook_y
 
 
 _qsv_ok = None
 RENDER_SECONDS = 600      # one clip's video encode; far beyond normal, so a frozen encoder is stopped, not waited on
+
+
+def _scale_face(face, from_wh, to_w, to_h):
+    """Move a webcam box from the file it was found on onto the file being cut."""
+    if not face or not from_wh or not to_w or not to_h:
+        return face
+    ow, oh = int(from_wh[0] or 0), int(from_wh[1] or 0)
+    if ow <= 0 or oh <= 0 or (ow == to_w and oh == to_h):
+        return face
+    sx, sy = to_w / ow, to_h / oh
+    return [int(round(face[0] * sx)), int(round(face[1] * sy)),
+            int(round(face[2] * sx)), int(round(face[3] * sy))]
 
 
 def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, src_w: int, src_h: int) -> dict:
@@ -270,9 +414,15 @@ def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, sr
     start, end = clip["start"], clip["end"]
     layout, fg_h, hook_y, cap_y = geometry(src_w, src_h, clip.get("layout", "blur"))
     face = clip.get("facecam")
+    if face and clip.get("facecam_size"):
+        face = _scale_face(face, clip["facecam_size"], src_w, src_h)
+    if face and len(face) == 4 and src_h > 8:
+        face = _fit_band(face, src_w, src_h)
     if layout == "gameplay" and not (face and len(face) == 4):
         layout = "crop"     # no webcam found: the game fills the screen, which is still the right shape
     hook_y = _hook_y(layout, hook_y, face)
+    if layout == "gameplay" and face and len(face) == 4 and face[2] > 8:
+        cap_y = H - 180
     ass = build_ass(words if clip.get("captions", True) else [], start, end, clip.get("hook", ""), clip.get("style", "bounce"),
                     clip.get("highlight_words", []), hook_y, cap_y)
     # The clip is made in a short work folder and moved into place afterwards. The caption step of ffmpeg cannot
@@ -281,25 +431,45 @@ def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, sr
     # break the filter syntax).
     work = Path(tempfile.mkdtemp(prefix="pk"))
     try:
-        return _render_in(work, src, out_dir, name, start, end, layout, fg_h, ass, face=face)
+        return _render_in(work, src, out_dir, name, start, end, layout, fg_h, ass, face=face,
+                          src_w=src_w, src_h=src_h)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layout, fg_h, ass: str, face=None) -> dict:
+def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layout, fg_h, ass: str, face=None,
+               src_w=0, src_h=0) -> dict:
     global _qsv_ok
     (work / f"{name}.ass").write_text(ass, encoding="utf-8")
     (work / "f").mkdir()
     for f in config.FONTS_DIR.glob("*.ttf"):
         shutil.copyfile(f, work / "f" / f.name)
-    fc = _filter(layout, fg_h, face) + f"[v0]ass={name}.ass:fontsdir=f[v]"
-    base = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{end - start:.2f}", "-i", str(src),
-            "-filter_complex", fc, "-map", "[v]", "-map", "0:a:0", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
-            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", "-pix_fmt"]
+    # Fast-seek a little before the cut, keep the file's own timestamps, then trim picture and sound
+    # to the same second. Seeking only on open lands on an earlier keyframe for video, while audio
+    # starts on time — you hear the moment, then see it. Cutting both inside the filter fixes that.
+    dur = max(0.05, float(end) - float(start))
+    # -copyts keeps the file's own clock, and a file rarely starts at 0 (a live piece starts at about 1.4 s,
+    # a downloaded stretch at its keyframe). Add that start so picture and sound are both cut at the real second.
+    t0 = _stream_start(src)
+    a0 = max(0.0, float(start)) + t0
+    b0 = a0 + dur
+    seek = max(0.0, a0 - SEEK_PAD)
+    fc = (f"[0:v]trim=start={a0:.3f}:end={b0:.3f},setpts=PTS-STARTPTS[vin];"
+          + _filter(layout, fg_h, face, src_w, src_h, vin="vin")
+          + f"[v0]ass={name}.ass:fontsdir=f[v];"
+          + f"[0:a]atrim=start={a0:.3f}:end={b0:.3f},asetpts=PTS-STARTPTS,"
+            f"aresample=48000:async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11[a]")
+    base = ["ffmpeg", "-y", "-v", "error", "-ss", f"{seek:.3f}", "-copyts", "-i", str(src),
+            "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+            "-avoid_negative_ts", "make_zero", "-muxdelay", "0", "-muxpreload", "0",
+            "-movflags", "+faststart", "-pix_fmt"]
     encoders = []
     if _qsv_ok is not False:
-        encoders.append(("qsv", ["nv12", "-c:v", "h264_qsv", "-global_quality", "23", "-preset", "fast"]))
-    encoders.append(("x264", ["yuv420p", "-c:v", "libx264", "-crf", "21", "-preset", "veryfast"]))
+        encoders.append(("qsv", ["nv12", "-c:v", "h264_qsv", "-global_quality", "20", "-preset", "fast"]))
+    encoders.append(("x264", ["yuv420p", "-c:v", "libx264", "-crf", "19", "-preset", "veryfast", "-profile:v", "high"]))
     err = None
     for label, enc in encoders:
         p = subprocess.run(base + enc + [f"{name}.mp4"], cwd=work, capture_output=True, text=True,
@@ -313,6 +483,10 @@ def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layo
             _qsv_ok = False
     else:
         raise RuntimeError(f"Render failed: {err}")
+    try:
+        line_up(work / f"{name}.mp4", work)
+    except Exception:  # noqa: BLE001 - a clip that cannot be lined up is still a good clip
+        pass
     cover_t = min(1.2, (end - start) / 2)
     run(["ffmpeg", "-y", "-v", "error", "-ss", f"{cover_t:.2f}", "-i", f"{name}.mp4", "-frames:v", "1",
          "-q:v", "3", f"{name}.jpg"], cwd=work)

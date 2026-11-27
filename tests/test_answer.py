@@ -1,9 +1,9 @@
-"""A model that is not careful writes a sentence in front of the JSON, a second object after it, or a
+﻿"""A model that is not careful writes a sentence in front of the JSON, a second object after it, or a
 code fence around it. The answer is looked for inside the answer rather than demanded of it.
 
 Runs against the code directly, with its own empty data folder."""
 import os, sys, tempfile
-os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-answer-")
+os.environ["CLIPFORGE_DATA"] = tempfile.mkdtemp(prefix="pc-answer-")
 sys.path.insert(0, ".")
 from studio.ai import _parse
 fails = []

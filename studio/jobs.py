@@ -1,8 +1,9 @@
-"""Job pipeline: get video -> audio -> transcript -> AI picks -> rendered clips. One heavy task at a time."""
+﻿"""Job pipeline: get video -> audio -> transcript -> AI picks -> rendered clips. One heavy task at a time."""
 import collections
 import json
 import os
 import math
+import re
 import queue
 import shutil
 import threading
@@ -107,11 +108,11 @@ _by_user: dict = {}                       # user -> {job id: job}: listing one p
 _lock = threading.RLock()
 on_clip_ready: list = []   # callbacks (job, clip), run once when a clip first finishes
 
-DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "layout": "blur", "quality": 720,
+DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "layout": "blur", "quality": 1080,
             "range_start": None, "range_end": None, "captions": True}
 
 
-LIMITS = {"max_clips": (1, 20), "min_len": (5, 120), "max_len": (10, 180), "quality": (360, 1080)}
+LIMITS = {"max_clips": (1, 20), "min_len": (5, 120), "max_len": (10, 180), "quality": (1080, 1080)}   # always 1080p
 
 
 def clean_options(options) -> dict:
@@ -146,7 +147,8 @@ def job_dir(jid) -> Path:
     return Path(_jobs[jid]["dir"])
 
 
-HIDDEN = ("dir", "user", "source_path", "recover")
+HIDDEN = ("dir", "user", "source_path", "recover", "_facecam_checked", "_facecam_tries")
+_face_locks, _face_locks_mu = {}, threading.Lock()
 
 
 def public(job) -> dict:
@@ -361,6 +363,13 @@ def request_render(jid, cid, changes: dict):
     for k in ("hook", "title", "description", "style", "layout"):
         if k in changes:
             new[k] = str(changes[k])[:{"hook": 60, "title": 100, "description": 2000}.get(k, 20)]
+    if "hashtags" in changes:
+        raw = changes["hashtags"]
+        if isinstance(raw, str):
+            parts = re.split(r"[,\s]+", raw)
+        else:
+            parts = list(raw or [])
+        new["hashtags"] = [re.sub(r"\W", "", str(t).lstrip("#"))[:30] for t in parts if str(t).strip()][:12]
     if new.get("style") not in render.STYLES:
         new["style"] = DEFAULTS["style"]
     if new.get("layout") not in render.LAYOUTS:
@@ -381,6 +390,7 @@ def render_one(job, clip, words):
         src = Path(clip["src"]) if clip.get("src") else Path(job["source_path"])
         if not clip.get("src"):
             clip["end"] = min(clip["end"], job["duration"])
+        _attach_facecam(job, clip, path=str(src))
         local = dict(clip, start=clip["start"] - off, end=clip["end"] - off, hook=roman.to_roman(clip.get("hook") or ""))
         near = _caption_words(job, clip, words, off) if clip.get("captions", True) else []
         out = render.render_clip(src, d / "clips", clip["id"], local, near, job["width"], job["height"])
@@ -420,7 +430,7 @@ def _caption_words(job, clip, words, off):
     return [dict(w, s=w["s"] - off, e=w["e"] - off) for w in roman.words(raw)]
 
 
-CLIP_MINUTES = float(config.env("PEAKCUT_CLIP_MINUTES", "15"))     # the longest one clip may take to make
+CLIP_MINUTES = float(config.env("CLIPFORGE_CLIP_MINUTES", "15"))     # the longest one clip may take to make
 
 
 def _wait_for_clips(job, futures, began, workers):
@@ -479,7 +489,7 @@ def _piece_again(job, clip):
     until = clip["end"] + PAD if not job.get("duration") else min(job["duration"], clip["end"] + PAD)
     try:
         piece = media.download_section(src["url"], d / "clips", f"{clip['id']}.src", want, until,
-                                       int(job["options"]["quality"]), exact=True)
+                                       config.QUALITY, exact=True)
         meta = media.probe(piece)
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"Could not fetch this part of the video: {safe.friendly(e, 250)}") from e
@@ -496,7 +506,7 @@ def _fetch_piece(job, clip, full_audio):
     try:
         want = max(0.0, clip["start"] - PAD)
         piece = media.download_section(job["source"]["url"], d / "clips", f"{clip['id']}.src", want,
-                                       min(job["duration"], clip["end"] + PAD), int(o["quality"]))
+                                       min(job["duration"], clip["end"] + PAD), config.QUALITY)
         wav = d / "clips" / f"{clip['id']}.wav"
         media.extract_audio(piece, wav)
         part = media.load_audio(wav)
@@ -523,24 +533,148 @@ def _covers(words: list, start: float, end: float) -> bool:
     return len(inside) >= 25 * minutes and inside[-1]["s"] >= start + 0.85 * (end - start)
 
 
-def _facecam(job) -> list | None:
+def _face_lock(job):
+    """One lock per video, so every clip waits for the same webcam search instead of racing."""
+    key = job.get("id") or id(job)
+    with _face_locks_mu:
+        if key not in _face_locks:
+            _face_locks[key] = threading.Lock()
+        return _face_locks[key]
+
+
+def _stamp_facecam(job, box, size=None):
+    """Put the webcam on the job and on every clip of it, so none of them miss the stacked layout.
+
+    Clips already made keep the layout the person picked when they re-make them."""
+    job["facecam"] = list(box)
+    if size and len(size) == 2:
+        job["facecam_size"] = [int(size[0]), int(size[1])]
+    size = job.get("facecam_size")
+    for c in job.get("clips") or []:
+        if not isinstance(c, dict):
+            continue
+        c["facecam"] = list(box)
+        if size:
+            c["facecam_size"] = list(size)
+        if c.get("version", 0) == 0:
+            c["layout"] = "gameplay"
+
+
+def saved_facecam(job, path):
+    """The webcam box this streamer's person drew once, in source pixels: (box, (width, height)) or None."""
+    c = creators.get(job.get("creator")) if job.get("creator") else None
+    frac = creators.clean_box((c or {}).get("facecam_box"))
+    if not frac:
+        return None
+    w, h = facecam._size(path)
+    if not w or not h:
+        return None
+    return [frac[0] * w, frac[1] * h, frac[2] * w, frac[3] * h], (w, h)
+
+
+def clip_frame(job, clip) -> bytes:
+    """One picture from the middle of this clip in the original video, for drawing the webcam box on."""
+    import subprocess
+    if not clip.get("src") and not job.get("source_path"):
+        _piece_again(job, clip)
+    src = Path(clip["src"]) if clip.get("src") else Path(job.get("source_path") or "")
+    if not src.is_file():
+        return b""
+    off = clip.get("src_offset", 0.0) if clip.get("src") else 0.0
+    at = max(0.0, (clip["start"] + clip["end"]) / 2 - off)
+    try:
+        return subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{at:.2f}", "-i", str(src), "-frames:v", "1",
+             "-vf", "scale=960:-2", "-pix_fmt", "yuvj420p", "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+            capture_output=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or b""
+    except Exception:  # noqa: BLE001
+        return b""
+
+
+def set_facecam(job, frac, remake=True):
+    """The person drew the webcam: use it on every clip of this video, and make the finished ones again."""
+    frac = creators.clean_box(frac)
+    if not frac:
+        raise ValueError("That box is too small to be a webcam.")
+    first = next((c for c in job.get("clips") or [] if c.get("src") and Path(c["src"]).is_file()), None)
+    path = (job.get("source_path") if job.get("source_path") and Path(job["source_path"]).is_file() else None) \
+        or (first or {}).get("src")
+    w, h = (facecam._size(path) if path else (0, 0))
+    if not (w and h):
+        w, h = job.get("width") or 0, job.get("height") or 0
+    if not (w and h):
+        raise ValueError("The video isn't on this computer any more, so the webcam can't be placed.")
+    with _face_lock(job):
+        job["_facecam_checked"] = True
+        _stamp_facecam(job, [frac[0] * w, frac[1] * h, frac[2] * w, frac[3] * h], (w, h))
+        queued = []
+        for c in job.get("clips") or []:
+            c["layout"] = "gameplay"
+            if remake and c.get("status") == "done":
+                c["status"] = "queued"
+                queued.append(c["id"])
+        save(job)
+    for cid in queued:
+        _q.put(("clip", job["id"], cid))
+    return len(queued)
+
+
+def _facecam(job, path=None) -> list | None:
     """Where the webcam is in the source: once for the whole video, for every clip of it.
 
-    Only a sure answer is used. A box that is a scoreboard drawn over the game would
-    put a picture of a scoreboard in the corner of the clip. One frame is also shown to
-    the AI, which tells a person from a game character better than any measurement can;
-    what it says is measured again on the picture, so it cannot do any harm."""
-    path = job.get("source_path")
-    if not path or not Path(path).is_file():
-        return None
-    try:
-        box = facecam.detect(path, ask=brain.look_for_facecam)
-    except Exception:  # noqa: BLE001 - a missing facecam is not a failure
-        return None
-    if not box or box.get("conf") != "high":
-        return None
-    job["facecam"] = [box["x"], box["y"], box["w"], box["h"]]
-    return job["facecam"]
+    Clips are made in parallel, so they all wait on one search. The whole video is
+    preferred over a short clip piece, which can miss a webcam that is really there.
+    A download that is still running is tried again later, not remembered as "no webcam"."""
+    with _face_lock(job):
+        if job.get("facecam"):
+            return job["facecam"]
+        if job.get("_facecam_checked"):
+            return None
+        path = job.get("source_path") or path
+        if not path or not Path(path).is_file():
+            return None
+        mine = saved_facecam(job, path)
+        if mine:
+            job["_facecam_checked"] = True
+            _stamp_facecam(job, mine[0], mine[1])
+            return job["facecam"]
+        try:
+            box = facecam.detect(path, ask=brain.look_for_facecam)
+        except Exception:  # noqa: BLE001 - a missing facecam is not a failure
+            job["_facecam_tries"] = job.get("_facecam_tries", 0) + 1
+            if job["_facecam_tries"] >= 3:
+                job["_facecam_checked"] = True
+            return None
+        if not box:
+            whole = bool(job.get("source_path")) and path == job.get("source_path")
+            job["_facecam_tries"] = job.get("_facecam_tries", 0) + 1
+            if whole or job["_facecam_tries"] >= 3:
+                job["_facecam_checked"] = True
+            return None
+        job["_facecam_checked"] = True
+        size = (job.get("width"), job.get("height"))
+        if not (size[0] and size[1]):
+            size = facecam._size(path)
+        _stamp_facecam(job, [box["x"], box["y"], box["w"], box["h"]], size)
+        return job["facecam"]
+
+
+def _attach_facecam(job, clip, path=None, auto=None):
+    """Put the webcam box on this clip so the stacked layout can use it.
+
+    The first make of a clip (`auto` or version 0) switches to facecam-on-top when
+    a webcam is found. A re-make keeps the layout picked in the editor: blur, zoom,
+    crop or gameplay."""
+    if auto is None:
+        auto = clip.get("version", 0) == 0
+    box = _facecam(job, path=path)
+    if not box:
+        return
+    clip["facecam"] = list(box)
+    if job.get("facecam_size"):
+        clip["facecam_size"] = list(job["facecam_size"])
+    if auto:
+        clip["layout"] = "gameplay"
 
 
 def _run_job(job):
@@ -563,7 +697,6 @@ def _run_job(job):
         job["game"] = game
     t0 = time.time()
     notes = []
-    face = False       # where the webcam is in the source, found once; False means not looked for yet
     usage.set_context(job["creator"], job["title"] or src.get("name"))
     resuming = bool(job.pop("resume", False)) and (d / "words.json").is_file()
     if resuming:   # after a restart: keep the transcript parts, clips and AI answers already made, and carry on
@@ -593,7 +726,7 @@ def _run_job(job):
         span = (o["range_end"] or meta["duration"]) - (o["range_start"] or 0)
         pieces = span > LONG_VIDEO or meta["duration"] <= 0
         if not pieces:  # shorter video: fetch all of it in the background while the audio is worked on
-            video = fetch.submit(media.download, src["url"], d, int(o["quality"]))
+            video = fetch.submit(media.download, src["url"], d, config.QUALITY)
         audio_file = media.download_audio(src["url"], d, lambda p: _set(job, progress=0.03 + 0.1 * p))
     else:
         pieces, audio_file = False, Path(src["path"])
@@ -603,6 +736,8 @@ def _run_job(job):
         _set(job, source_path=str(audio_file), width=info["width"], height=info["height"], duration=info["duration"])
         if not job.get("thumb") and media.save_thumb(d, video=audio_file):
             _set(job, thumb=True)
+        _set(job, stage="Looking for a webcam")
+        _facecam(job)
     wav = d / "audio.wav"
     media.extract_audio(audio_file, wav)
     audio = media.load_audio(wav)
@@ -628,7 +763,7 @@ def _run_job(job):
                 except Exception as e:  # noqa: BLE001 - sites sometimes refuse a download
                     notes.append(f"Video download refused once ({str(e)[-80:]}), retrying")
                     try:
-                        path = media.download(src["url"], d, int(o["quality"]))
+                        path = media.download(src["url"], d, config.QUALITY)
                     except Exception as e2:  # noqa: BLE001
                         notes.append(f"Whole-video download failed ({str(e2)[-80:]}), fetching clip parts instead")
                 if path:
@@ -657,6 +792,8 @@ def _run_job(job):
                 exact[clip["id"]] = (a0 / 16000, b0 / 16000, tw)
                 words_now = tw
         if clip["status"] != "error":
+            src_path = job.get("source_path") or clip.get("src")
+            _attach_facecam(job, clip, path=src_path)
             render_one(job, clip, words_now)
 
     cpus = os.cpu_count() or 4
@@ -757,12 +894,10 @@ def _run_job(job):
             c.update(id=f"clip{len(job['clips']) + 1:02d}", start=round(c["start"] + shift, 2),
                      end=round(c["end"] + shift, 2), style=o["style"], layout=o["layout"],
                      captions=o.get("captions", True), status="queued", version=0)
-            # Only the gameplay layout uses a webcam, so it is only looked for then, and only once: a
-            # stream with no webcam is not looked for again on every clip of it.
-            if o["layout"] == "gameplay" and face is False:
-                face = _facecam(job)
-            if face:
-                c["facecam"] = face
+            if job.get("facecam"):
+                _stamp_facecam(job, job["facecam"], job.get("facecam_size"))
+                c["facecam"] = list(job["facecam"])
+                c["layout"] = "gameplay"
             job["clips"].append(c)
             futures.append((renders.submit(ctx.bind(make), c, list(words)), c))
         job["ai"] = {"model": model, "tokens": tokens, "note": "", "log": notes[-5:]}
@@ -845,10 +980,26 @@ def _pick_up_after_restart():
             save(j)
 
 
+def _line_up_old_clips():
+    """Clips made before the sound/picture fix may start with the sound ahead. Fix each one in place, once, without
+    re-encoding. A clip already in step is left alone."""
+    try:
+        for mp4 in Path(config.DATA_DIR).glob("users/*/**/clips/clip*.mp4"):
+            if ".src" in mp4.name or mp4.name.startswith("fixed_"):
+                continue
+            try:
+                render.line_up(mp4, mp4.parent)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
 def start():
     load.start()
     load_all()
     _pick_up_after_restart()
+    threading.Thread(target=_line_up_old_clips, daemon=True).start()
     for _ in range(max(1, config.JOB_WORKERS)):
         threading.Thread(target=_worker, daemon=True).start()
     threading.Thread(target=_worker, args=(True,), daemon=True).start()   # re-making a single clip never waits behind whole videos

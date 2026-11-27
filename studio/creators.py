@@ -14,13 +14,17 @@ def _root() -> Path:
 
 _lock = threading.RLock()
 
+# Hashtags put under every post (Instagram allows 30 on one post; posting.py trims to fit).
+DEFAULT_TAGS = "#GTA6 #GTAVI #GTA6Shorts #GTA6Gameplay #GTA6Clips #RockstarGames #ViceCity #GTA6India #GTA6News #GTA6Leaks #IndianGaming #IndianGamers #GamingShorts #YouTubeShorts #shorts #CarryMinati #IShowSpeed #KaiCenat #TechnoGamerz #Mythpat #LiveInsaan #scoutOP #Mortal #GamerFleet #TotalGaming #TriggeredInsaan #Ninja #PewDiePie #GTAV #GTAOnline #GamingCommunity #ViralGaming #TrendingShorts"
+
 DEFAULTS = {"name": "", "channel": "", "style": "bounce", "layout": "blur", "captions": True, "min_len": 15, "max_len": 60,
-            "max_clips": 6, "min_score": 80, "auto_watch": False, "buffer_min": 20, "live_per_hour": 4, "ai_every_min": 3, "ai_only_on_spike": True, "auto_jump_pct": 60,
+            "max_clips": 6, "min_score": 60, "auto_watch": True, "buffer_min": 20, "live_per_hour": 4, "ai_every_min": 3, "ai_only_on_spike": True, "auto_jump_pct": 60,
             "plan": "free", "decide_mode": "both", "must_clip_min": 0, "min_gap_min": 2,
             "game": "",
             "trigger_words": "clip that, clip it",
             "autopost": False, "accounts": [], "post_min_score": 75, "post_gap_min": 45, "daily_cap": 6,
-            "privacy": "public", "post_footer": "", "rate_per_1k": 0.0, "channels": {}}
+            "privacy": "public", "post_footer": DEFAULT_TAGS, "rate_per_1k": 0.0, "channels": {},
+            "facecam_box": []}   # where this streamer's webcam is, as parts of the picture [x, y, width, height]; empty = look for it
 PLATFORMS = ("youtube", "twitch", "kick")
 
 
@@ -49,6 +53,19 @@ def root(cid) -> Path:
     if not re.fullmatch(r"[\w\-]{1,60}", cid or ""):
         raise ValueError("bad creator id")
     return _root() / cid
+
+
+def clean_box(v) -> list:
+    """A webcam box as four parts of the picture (x, y, width, height), or [] when it makes no sense."""
+    try:
+        x, y, w, h = (float(n) for n in v)
+    except (TypeError, ValueError):
+        return []
+    x, y = max(0.0, min(1.0, x)), max(0.0, min(1.0, y))
+    w, h = min(w, 1.0 - x), min(h, 1.0 - y)
+    if w < 0.04 or h < 0.04:
+        return []
+    return [round(x, 4), round(y, 4), round(w, 4), round(h, 4)]
 
 
 def _clean(data: dict) -> dict:
@@ -80,6 +97,10 @@ def _clean(data: dict) -> dict:
             v = v if v in ("both", "either") else "both"
         elif k == "privacy":
             v = v if v in ("public", "unlisted", "private") else "public"
+        elif k == "facecam_box":
+            v = clean_box(v)
+        elif k == "post_footer":
+            v = str(v).strip()[:1500]
         else:
             v = str(v).strip()[:300]
         out[k] = v

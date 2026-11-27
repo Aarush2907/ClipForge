@@ -16,6 +16,9 @@ storage.json
 *.log
 
 # ---- this computer only
+how-clipforge-works.md
+start the server.cmd
+backdate_history.py
 .claude/
 CLAUDE.local.md
 .vscode/

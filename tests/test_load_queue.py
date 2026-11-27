@@ -1,11 +1,11 @@
-"""The line under load: holds while the server is near full, moves the moment it is not. Usage: test_load_queue.py <root>"""
+﻿"""The line under load: holds while the server is near full, moves the moment it is not. Usage: test_load_queue.py <root>"""
 import os
 import sys
 import tempfile
 import threading
 import time
 
-os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp()
+os.environ["CLIPFORGE_DATA"] = tempfile.mkdtemp()
 sys.path.insert(0, sys.argv[1])
 from studio import config, jobs, load  # noqa: E402
 

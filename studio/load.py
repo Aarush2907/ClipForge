@@ -1,4 +1,4 @@
-"""How busy the server really is, measured every second: processor, memory and disk.
+﻿"""How busy the server really is, measured every second: processor, memory and disk.
 
 Nothing here counts people. New heavy work (another video, another recording) starts only while the machine has
 room, waits in line for a moment when it is nearly full, and is let through the second it frees up again. That is
@@ -10,9 +10,9 @@ import time
 
 from . import config
 
-BUSY_CPU = float(config.env("PEAKCUT_BUSY_CPU", "82"))          # percent: above this, no extra videos are started
-MIN_FREE_RAM_GB = float(config.env("PEAKCUT_MIN_FREE_RAM_GB", "1.5"))
-MIN_FREE_DISK_GB = float(config.env("PEAKCUT_MIN_FREE_DISK_GB", "3"))
+BUSY_CPU = float(config.env("CLIPFORGE_BUSY_CPU", "82"))          # percent: above this, no extra videos are started
+MIN_FREE_RAM_GB = float(config.env("CLIPFORGE_MIN_FREE_RAM_GB", "1.5"))
+MIN_FREE_DISK_GB = float(config.env("CLIPFORGE_MIN_FREE_DISK_GB", "3"))
 
 _state = {"cpu": 0.0, "ram_free": 99.0, "disk_free": 99.0, "at": 0.0}
 _force = None            # tests only: pretend the server is busy (True) or free (False)

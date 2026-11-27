@@ -1,4 +1,4 @@
-"""Big files sent in pieces: they arrive whole, and nobody can misuse the pieces address.
+﻿"""Big files sent in pieces: they arrive whole, and nobody can misuse the pieces address.
 Usage: test_upload_parts.py <base url of a running test server>"""
 import hashlib
 import os
@@ -59,7 +59,7 @@ r = a.post(f"/api/upload/{s['id']}/finish", json={})
 job = r.json()
 check("the pieces are joined into a video", r.status_code == 200 and bool(job.get("id")), r.text[:120])
 check("finishing twice does not make a second video", a.post(f"/api/upload/{s['id']}/finish", json={}).status_code == 404)
-data_dir = os.environ.get("PEAKCUT_DATA")
+data_dir = os.environ.get("CLIPFORGE_DATA")
 if data_dir and job.get("id"):
     src = list(Path(data_dir).glob(f"users/*/jobs/{job['id']}/source.mp4"))
     check("the file arrived byte for byte", bool(src) and hashlib.sha256(src[0].read_bytes()).hexdigest() == hashlib.sha256(data).hexdigest())
